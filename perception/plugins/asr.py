@@ -1205,6 +1205,191 @@ def _model_dir_for(cfg: dict, spec: dict) -> str:
     return requested
 
 
+# ── WebSocket VAD session ─────────────────────────────────────────────────────
+# One per /ws/asr connection (main._ws_asr_handler). The ROS plugin path runs
+# the same silero weights in a worker process (_vad_worker); this class is the
+# in-process twin for the WS channel. No torch, no webRTC fallback — just the
+# silero ONNX through sherpa-onnx, the same 512-sample windows the worker uses.
+#
+# Wire contract consumed by main.py:
+#   session.init()
+#   session.process_chunk(pcm, ts) -> (utterance_pcm, start_ts, end_ts) | None
+#   session.pop_pending()          -> same, from the outbox (extra sentences
+#                                     completed by one chunk)
+#   session.flush()                -> same; also forces the in-progress segment
+#                                     out of the VAD for a connection that ends
+#                                     without trailing silence
+#
+# One call yields at most one utterance so the handler sends exactly one
+# asr_result frame per call.
+
+VAD_WS_MIN_UTTERANCE_S = 0.3
+
+
+class VadSession:
+    """Sherpa-onnx silero VAD session for the WebSocket ASR channel."""
+
+    WINDOW_SAMPLES = 512  # silero window @ 16 kHz
+
+    def __init__(self, threshold: float = SPEECH_THRESH,
+                 silence_ms: int = 400, pre_roll_ms: int = 500):
+        self._threshold = float(threshold)
+        self._silence_ms = int(silence_ms)
+        self._pre_roll_ms = int(pre_roll_ms)
+        self._vad = None
+        self._history = None
+        self._pending = bytearray()
+        self._outbox: deque = deque()
+        self._ts = 0.0
+
+    def init(self) -> None:
+        import sherpa_onnx
+        from utils.model_downloader import ensure_model
+
+        vad_model_dir = '/models/sherpa-onnx/vad'
+        ensure_model("vad", vad_model_dir)
+        vad_config = sherpa_onnx.VadModelConfig(
+            silero_vad=sherpa_onnx.SileroVadModelConfig(
+                model=os.path.join(vad_model_dir, "silero_vad.onnx"),
+                threshold=self._threshold,
+                min_silence_duration=self._silence_ms / 1000.0,
+                min_speech_duration=0.1,
+                window_size=self.WINDOW_SAMPLES,
+                max_speech_duration=VAD_MAX_SPEECH_S,
+            ),
+            sample_rate=SAMPLE_RATE,
+            num_threads=1,
+            # CPU on purpose: silero VAD is one 512-sample inference at a time;
+            # a CUDA session would add kernel launch + H2D/D2H per 32 ms of
+            # audio and a second CUDA context inside the pod's <10% GPU budget.
+            provider="cpu",
+        )
+        self._vad = sherpa_onnx.VoiceActivityDetector(
+            vad_config, buffer_size_in_seconds=VAD_BUFFER_S)
+        self._history = PcmHistory(SAMPLE_RATE * (VAD_BUFFER_S + 1))
+
+    # ── internals ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _segment_pcm(samples) -> bytes:
+        return struct.pack(
+            f'<{len(samples)}h',
+            *[int(max(-32768, min(32767, s * 32768))) for s in samples])
+
+    def _drain_segments(self, ts: float) -> None:
+        while not self._vad.empty():
+            seg = self._vad.front
+            pcm = self._segment_pcm(seg.samples)
+            self._vad.pop()
+            if len(pcm) / 2 / SAMPLE_RATE < VAD_WS_MIN_UTTERANCE_S:
+                continue
+            # The VAD only reports a segment after min_silence_duration of
+            # trailing silence; the pre-roll rewinds to the segment start the
+            # same way the worker does (PcmHistory.pre_roll).
+            silence_samples = int(SAMPLE_RATE * self._silence_ms / 1000)
+            pre_pcm = self._history.pre_roll(
+                getattr(seg, 'start', None),
+                len(pcm) // 2,
+                max(0, int(SAMPLE_RATE * self._pre_roll_ms / 1000)),
+                silence_samples)
+            utterance = pre_pcm + pcm
+            end_ts = ts
+            start_ts = end_ts - len(utterance) / 2 / SAMPLE_RATE
+            self._outbox.append((utterance, start_ts, end_ts))
+
+    def _feed_windows(self, ts: float) -> None:
+        """Feed whole 512-sample windows from the pending buffer into the VAD."""
+        window_bytes = self.WINDOW_SAMPLES * 2
+        while len(self._pending) >= window_bytes:
+            window = bytes(self._pending[:window_bytes])
+            del self._pending[:window_bytes]
+            samples = struct.unpack(f'<{self.WINDOW_SAMPLES}h', window)
+            self._history.append(window)
+            self._vad.accept_waveform([s / 32768.0 for s in samples])
+            self._drain_segments(ts)
+
+    # ── wire contract ──────────────────────────────────────────────────────
+
+    def process_chunk(self, pcm: bytes, ts: float):
+        if self._outbox:
+            return self._outbox.popleft()
+        if not pcm or self._vad is None:
+            return None
+        self._ts = ts
+        self._pending.extend(pcm[: len(pcm) // 2 * 2])
+        self._feed_windows(ts)
+        if self._outbox:
+            return self._outbox.popleft()
+        return None
+
+    def pop_pending(self):
+        """Next completed utterance left over from the previous call, if any."""
+        return self._outbox.popleft() if self._outbox else None
+
+    def flush(self):
+        """Force out any in-progress speech (client sent 'flush')."""
+        if self._outbox:
+            return self._outbox.popleft()
+        if self._vad is None:
+            return None
+        if self._pending:
+            pad_bytes = (self.WINDOW_SAMPLES * 2 - len(self._pending)) \
+                % (self.WINDOW_SAMPLES * 2)
+            self._pending.extend(b'\x00\x00' * (pad_bytes // 2))
+            self._feed_windows(self._ts)
+        if hasattr(self._vad, 'flush'):
+            try:
+                self._vad.flush()
+            except Exception as error:  # pragma: no cover - version guard
+                log.debug(f"[ws-vad] vad.flush() failed: {error}")
+            self._drain_segments(self._ts)
+        if self._outbox:
+            return self._outbox.popleft()
+        return None
+
+
+_WS_ADAPTER_CACHE: dict = {}
+_WS_ADAPTER_LOCK = threading.Lock()
+
+
+def _acquire_ws_adapter(cfg: dict, on_status=None) -> Optional[ASRAdapter]:
+    """Build-or-reuse the WS-path adapter: LRU-1, single-flight.
+
+    The /ws/asr handler used to build a fresh adapter per connection: every
+    handshake re-inflated the int8 weights (sensevoice-small ~118 MB) and two
+    concurrent connections would hold two full sessions inside the 4 GiB pod
+    envelope. The cache keeps exactly one (model, device, threads) session
+    alive, and the lock makes the first build single-flight so concurrent
+    handshakes download and load the bundle once.
+
+    Legacy provider/url/key fields in the config frame are deliberately not
+    read here or in _build_asr_adapter: offline_strict forbids any external or
+    internal LLM/TTS API gateway call, so recognition always runs on-device.
+    """
+    from utils.onnx_provider import normalize_device
+
+    model_name = resolve_asr_model(cfg.get('asr_model', DEFAULT_ASR_MODEL))
+    if model_name not in ASR_MODELS:
+        model_name = DEFAULT_ASR_MODEL
+    device = normalize_device(cfg.get('device'), cfg.get('hw_provider'))
+    if device not in ASR_MODELS[model_name]["devices"]:
+        device = "cpu"
+    # The evaluation pod is limited to 1 vCPU (Helm resources.cpu); the
+    # multi-thread default only makes sense when the client explicitly asks.
+    num_threads = int(cfg.get('num_threads') or 1)
+    key = (model_name, device, num_threads)
+    with _WS_ADAPTER_LOCK:
+        adapter = _WS_ADAPTER_CACHE.pop(key, None)
+        if adapter is None:
+            adapter = _build_asr_adapter(
+                {**cfg, 'asr_model': model_name, 'device': device,
+                 'num_threads': num_threads},
+                on_status=on_status)
+        _WS_ADAPTER_CACHE.clear()
+        _WS_ADAPTER_CACHE[key] = adapter
+        return adapter
+
+
 def _build_asr_adapter(cfg: dict, on_status=None) -> Optional[ASRAdapter]:
     """Build the configured adapter, optionally reporting progress.
 
