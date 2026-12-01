@@ -141,10 +141,20 @@ class PerceptionBundle:
 
         if plugins_cfg.get("asr", {}).get("enabled", False):
             from plugins.asr import ASRPlugin
-            self._plugins.append(
-                ASRPlugin(plugins_cfg["asr"], executor, speaker=speaker_plugin))
-            log.info("ASRPlugin loaded (speaker=%s)",
-                     "yes" if speaker_plugin else "no")
+            try:
+                self._plugins.append(
+                    ASRPlugin(plugins_cfg["asr"], executor, speaker=speaker_plugin))
+                log.info("ASRPlugin loaded (speaker=%s)",
+                         "yes" if speaker_plugin else "no")
+            except Exception:
+                # The ASR constructor downloads and loads the recognition
+                # weights; a transient failure must not take the whole bundle
+                # down. The MCP/WebSocket servers still come up, and the
+                # /ws/asr path builds its adapter per connection, so a dropped
+                # model fetch self-heals on the next connection.
+                log.error("ASRPlugin failed to load; continuing without it "
+                          "(the /ws/asr path retries on the next connection)",
+                          exc_info=True)
 
         tts_plugin = None
         if plugins_cfg.get("tts", {}).get("enabled", False):
