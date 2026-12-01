@@ -1246,7 +1246,7 @@ class VadSession:
         import sherpa_onnx
         from utils.model_downloader import ensure_model
 
-        vad_model_dir = '/models/sherpa-onnx/vad'
+        vad_model_dir = os.environ.get('VAD_MODEL_DIR', '/models/sherpa-onnx/vad')
         ensure_model("vad", vad_model_dir)
         vad_config = sherpa_onnx.VadModelConfig(
             silero_vad=sherpa_onnx.SileroVadModelConfig(
